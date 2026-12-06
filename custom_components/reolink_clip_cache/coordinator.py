@@ -18,6 +18,7 @@ import hashlib
 import logging
 import re
 import shutil
+import time
 from dataclasses import dataclass, field
 from datetime import date as dt_date, datetime, timedelta
 from pathlib import Path
@@ -88,6 +89,7 @@ from .const import (
     SEGMENTS_KEPT,
     MAX_CLIPS_PER_SWEEP,
     MAX_CONCURRENT_DOWNLOADS,
+    MIN_FREE_MB,
     OK_STATUSES,
     PLAIN_HTTP_SUFFIX,
     REOLINK_DOMAIN,
@@ -973,6 +975,9 @@ class ReolinkClipCacheCoordinator:
             async with self._semaphore:
                 if self._shutdown or self._is_cached(clip_id):
                     return False
+                if not await self._async_has_free_space():
+                    self._last_error = "not enough free disk space to cache another clip"
+                    return False
 
                 clip_path = self.clip_path(clip_id)
                 part_path = clip_path.with_suffix(".part")
@@ -1004,6 +1009,11 @@ class ReolinkClipCacheCoordinator:
                     "has_thumbnail": thumb_ok,
                     "cached_at": dt_util.utcnow().isoformat(),
                 }
+
+                # Hold the ceiling during a sweep: a backfill can otherwise pull
+                # far past it before async_sweep() reaches its single purge.
+                if self._cached_bytes() > self.max_cache_bytes:
+                    await self.async_purge()
 
                 self.hass.bus.async_fire(
                     EVENT_CLIP_CACHED,
@@ -1259,6 +1269,12 @@ class ReolinkClipCacheCoordinator:
         if segment is None:
             return 0
         seconds = self._clip_seconds(descriptor)
+        if not seconds:
+            self._last_error = (
+                "the recording has no usable end time, so a clip cannot be cut "
+                "out of it"
+            )
+            return 0
         ok = await self._run_ffmpeg(
             binary,
             "-y",
@@ -1726,6 +1742,12 @@ class ReolinkClipCacheCoordinator:
                 _remove_ids, self._clips_dir, self._thumbs_dir, orphans
             )
 
+        abandoned = await self.hass.async_add_executor_job(
+            _remove_stale_parts, self._clips_dir, DOWNLOAD_TIMEOUT * 2
+        )
+        if abandoned:
+            _LOGGER.info("Removed %d abandoned partial download(s)", abandoned)
+
         if missing or orphans:
             _LOGGER.info(
                 "Reconciled cache: dropped %d stale entr(ies), removed %d orphan file(s)",
@@ -1734,6 +1756,26 @@ class ReolinkClipCacheCoordinator:
             )
             self._schedule_save()
             async_dispatcher_send(self.hass, SIGNAL_INDEX_UPDATED)
+
+    def _cached_bytes(self) -> int:
+        """Return the bytes the index accounts for as cached."""
+        return sum(
+            int(record.get("size") or 0)
+            for record in self._index.values()
+            if record.get("cached_at")
+        )
+
+    async def _async_has_free_space(self) -> bool:
+        """Purge if the disk is nearly full, then say whether there is room."""
+
+        def free() -> int:
+            return shutil.disk_usage(self._root).free
+
+        floor = MIN_FREE_MB * 1024 * 1024
+        if await self.hass.async_add_executor_job(free) >= floor:
+            return True
+        await self.async_purge()
+        return await self.hass.async_add_executor_job(free) >= floor
 
     # ── Retention ──────────────────────────────────────────────────────
 
@@ -2314,3 +2356,19 @@ def _remove_ids(clips_dir: Path, thumbs_dir: Path, clip_ids: set[str]) -> None:
         (clips_dir / f"{clip_id}.mp4").unlink(missing_ok=True)
         (clips_dir / f"{clip_id}.part").unlink(missing_ok=True)
         (thumbs_dir / f"{clip_id}.jpg").unlink(missing_ok=True)
+
+
+def _remove_stale_parts(directory: Path, max_age_seconds: float) -> int:
+    """Delete abandoned .part downloads older than max age (executor)."""
+    if not directory.exists():
+        return 0
+    cutoff = time.time() - max_age_seconds
+    removed = 0
+    for path in directory.glob("*.part"):
+        try:
+            if path.stat().st_mtime < cutoff:
+                path.unlink(missing_ok=True)
+                removed += 1
+        except OSError:
+            continue
+    return removed
