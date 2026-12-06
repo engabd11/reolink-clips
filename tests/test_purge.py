@@ -6,7 +6,8 @@
 - A clip evicted for size leaves a marker so the sweep does not fetch it
   again; the age limit drops the marker later.
 - Reconcile drops index entries whose file is gone and deletes files the
-  index does not know.
+  index does not know, including abandoned .part downloads.
+- The size ceiling is applied per clip, so a sweep cannot overshoot it.
 - A sweep for a camera that does not exist sweeps nothing.
 
     pip install homeassistant && python tests/test_purge.py
@@ -15,6 +16,7 @@
 from __future__ import annotations
 
 import asyncio
+import os
 import pathlib
 import sys
 import tempfile
@@ -100,11 +102,63 @@ async def main() -> None:
     add(coord, "gone", 0, 1)
     (coord._clips_dir / "gone.mp4").unlink()
     (coord._clips_dir / "orphan.mp4").write_bytes(b"x")
+    abandoned = coord._clips_dir / "abandoned.part"
+    abandoned.write_bytes(b"x")
+    os.utime(abandoned, (0, 0))
     coord._index["marker"] = {"start": mod.dt_util.now().isoformat(), "evicted": True}
     await coord.async_reconcile()
     check("reconcile drops an entry whose file is gone", "gone" not in coord._index and "kept" in coord._index)
     check("and deletes a file the index does not know", files(coord) == {"kept"}, str(files(coord)))
+    check("and deletes an abandoned partial download", not abandoned.exists())
     check("and keeps eviction markers", "marker" in coord._index)
+
+    # The size ceiling is held while caching, not only once a sweep ends.
+    coord = make(pathlib.Path(tempfile.mkdtemp()), cache_days=7, max_mb=2)
+    coord._in_flight = set()
+    coord._semaphore = asyncio.Semaphore(1)
+    coord._shutdown = False
+    coord._last_error = ""
+    coord.hass.bus = types.SimpleNamespace(async_fire=lambda *_args: None)
+
+    async def download(_descriptor, dest):
+        dest.write_bytes(b"x" * MB)
+        return MB
+
+    async def faststart(src, dest):
+        src.replace(dest)
+        return True
+
+    async def thumbnail(_src, _dest):
+        return True
+
+    coord._async_download_with_retries = download
+    coord._async_faststart = faststart
+    coord._async_thumbnail = thumbnail
+
+    for number in range(6):
+        await coord._async_cache_clip(
+            {
+                "clip_id": f"clip{number}",
+                "camera": "carport",
+                "camera_name": "Carport",
+                "event_type": "person",
+                "start": (
+                    mod.dt_util.now() - timedelta(minutes=6 - number)
+                ).isoformat(),
+                "title": f"clip{number}",
+            }
+        )
+
+    check(
+        "the size ceiling holds while clips are cached, not only after a sweep",
+        len(files(coord)) == 2,
+        str(files(coord)),
+    )
+    check(
+        "and the index counts no more than the ceiling",
+        coord._cached_bytes() == 2 * MB,
+        str(coord._cached_bytes()),
+    )
 
     # A camera that does not exist sweeps nothing.
     coord = make(pathlib.Path(tempfile.mkdtemp()), cache_days=7, max_mb=100)

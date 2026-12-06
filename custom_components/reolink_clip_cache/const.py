@@ -181,6 +181,11 @@ OK_STATUSES: Final = (200, 206)
 # backfill still caches the most recent clips first and finishes over a few
 # sweeps instead of blocking everything else for minutes.
 MAX_CLIPS_PER_SWEEP: Final = 25
+
+# Stop caching when this much free space is left on the cache's filesystem.
+# The sweep purges first; if eviction cannot free enough, it stops rather than
+# filling the disk the Home Assistant VM runs on.
+MIN_FREE_MB: Final = 1024
 DOWNLOAD_CHUNK_SIZE: Final = 64 * 1024
 DOWNLOAD_TIMEOUT: Final = 180
 FFMPEG_TIMEOUT: Final = 60
